@@ -3,6 +3,11 @@ name: Build Project Maya Windows CUDA - Inkling, Qwen, Hy4
 on:
   workflow_dispatch:
     inputs:
+      runtime_only:
+        description: 'Only package CUDA runtime DLLs; skip recompiling the Maya engines'
+        type: boolean
+        default: false
+        required: false
       cuda_arch:
         description: 'Target GPU architecture (120 = RTX 50, 89 = RTX 40, 86 = RTX 30)'
         type: choice
@@ -18,6 +23,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ !inputs.runtime_only }}
     name: Windows CUDA 13.5 / sm_${{ inputs.cuda_arch }}
     runs-on: windows-2022
     timeout-minutes: 300
@@ -144,21 +150,57 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  cuda_runtime:
+    name: Package CUDA 13.5 runtime DLLs (x64)
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    steps:
+      - name: Install CUDA Toolkit 13.5 for runtime packaging
+        uses: ggml-org/llama.cpp/.github/actions/windows-setup-cuda@master
+        with:
+          cuda_version: '13.5'
+          cuda_arch: x64
+
       - name: Stage Windows CUDA runtime DLLs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $cudaBin = Join-Path $env:CUDA_PATH 'bin'
-          if (-not (Test-Path $cudaBin)) { throw "CUDA runtime folder missing: $cudaBin" }
+          if (-not $env:CUDA_PATH) { throw 'CUDA_PATH is missing after toolkit setup.' }
+          $cudaFolders = @(
+            (Join-Path $env:CUDA_PATH 'bin\x64'),
+            (Join-Path $env:CUDA_PATH 'bin')
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Container }
+          if ($cudaFolders.Count -eq 0) { throw "No CUDA runtime directories found under $env:CUDA_PATH" }
+          Write-Host "CUDA runtime search paths: $($cudaFolders -join ', ')"
           New-Item -ItemType Directory -Force -Path runtime | Out-Null
-          foreach ($pattern in @('cublas64_*.dll', 'cublasLt64_*.dll')) {
-            $matches = @(Get-ChildItem -Path $cudaBin -File -Filter $pattern)
-            if ($matches.Count -eq 0) { throw "Required CUDA DLL not found: $pattern" }
-            $matches | ForEach-Object { Copy-Item $_.FullName -Destination runtime -Force }
+
+          function Copy-CudaLibraries {
+            param(
+              [string]$Pattern,
+              [bool]$Required
+            )
+            $matches = @()
+            foreach ($folder in $cudaFolders) {
+              $matches = @(Get-ChildItem -LiteralPath $folder -File -Filter $Pattern -ErrorAction SilentlyContinue)
+              if ($matches.Count -gt 0) { break }
+            }
+            if ($matches.Count -eq 0) {
+              if ($Required) { throw "Required CUDA runtime DLL not found: $Pattern (searched $($cudaFolders -join ', '))" }
+              Write-Host "Optional CUDA DLL not found: $Pattern"
+              return
+            }
+            foreach ($dll in $matches) {
+              Copy-Item -LiteralPath $dll.FullName -Destination runtime -Force
+              Write-Host "Packaged: $($dll.Name) from $($dll.DirectoryName)"
+            }
           }
-          foreach ($pattern in @('cudart64_*.dll', 'nvrtc64*.dll', 'nvJitLink*.dll')) {
-            Get-ChildItem -Path $cudaBin -File -Filter $pattern -ErrorAction SilentlyContinue |
-              ForEach-Object { Copy-Item $_.FullName -Destination runtime -Force }
+
+          foreach ($name in @('cublas64_13.dll', 'cublasLt64_13.dll', 'cudart64_13.dll')) {
+            Copy-CudaLibraries -Pattern $name -Required $true
+          }
+          foreach ($name in @('nvrtc64*.dll', 'nvJitLink*.dll')) {
+            Copy-CudaLibraries -Pattern $name -Required $false
           }
 
       - name: Upload separately packaged CUDA runtime DLLs
