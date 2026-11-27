@@ -12,17 +12,13 @@ on:
           - '120'
           - '89'
           - '86'
-      build_vision:
-        description: 'Also compile the optional image encoder (maya-vision.exe)'
-        type: boolean
-        default: true
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Windows CUDA 13.4 / sm_${{ inputs.cuda_arch }}
+    name: Windows CUDA 13.5 / sm_${{ inputs.cuda_arch }}
     runs-on: windows-2022
     timeout-minutes: 300
 
@@ -35,10 +31,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install CUDA Toolkit 13.4 on the build runner
+      - name: Install CUDA Toolkit 13.5 on the build runner
         uses: ggml-org/llama.cpp/.github/actions/windows-setup-cuda@master
         with:
-          cuda_version: '13.4'
+          cuda_version: '13.5'
           cuda_arch: x64
 
       - name: Check Ninja and compiler prerequisites
@@ -49,11 +45,19 @@ jobs:
             choco install ninja -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'Ninja installation failed.' }
           }
-          if (-not $env:CUDA_PATH) { throw 'CUDA_PATH was not set by the CUDA setup action.' }
+          if (-not $env:CUDA_PATH) {
+            throw 'CUDA 13.5 setup did not set CUDA_PATH. Check the CUDA setup action for skipped version-specific installation steps.'
+          }
           $nvcc = Join-Path $env:CUDA_PATH 'bin\nvcc.exe'
           if (-not (Test-Path $nvcc)) { throw "CUDA compiler missing: $nvcc" }
-          & $nvcc --version
+          $nvccVersion = & $nvcc --version
           if ($LASTEXITCODE -ne 0) { throw 'CUDA compiler check failed.' }
+          $nvccVersion | ForEach-Object { Write-Host $_ }
+          if (($nvccVersion -join "`n") -notmatch 'release 13\.5') {
+            throw "Expected CUDA 13.5, but detected a different CUDA compiler at $nvcc."
+          }
+          $cudaRoot = (Resolve-Path $env:CUDA_PATH).Path
+          Write-Host "Verified CUDA 13.5 at $cudaRoot"
 
       - name: Download pinned llama.cpp sources required by Maya
         shell: pwsh
@@ -101,13 +105,12 @@ jobs:
       - name: Upload the successfully built engines BEFORE other packaging
         uses: actions/upload-artifact@v4
         with:
-          name: maya-engines-win-cuda13.4-sm${{ inputs.cuda_arch }}
+          name: maya-engines-win-cuda13.5-sm${{ inputs.cuda_arch }}
           path: compiled/
           if-no-files-found: error
           retention-days: 14
 
-      - name: Configure optional image encoder
-        if: inputs.build_vision
+      - name: Configure image encoder
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
@@ -115,15 +118,13 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release ^
             -DLLAMA_DIR="%CD%\third_party\llama.cpp" || exit /b 1
 
-      - name: Build optional image encoder
-        if: inputs.build_vision
+      - name: Build image encoder
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           cmake --build build-vision --parallel 2 --target maya-vision || exit /b 1
 
-      - name: Stage optional image encoder
-        if: inputs.build_vision
+      - name: Stage image encoder
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -135,11 +136,10 @@ jobs:
           Get-ChildItem -Path build-vision -Recurse -File -Filter '*.dll' |
             ForEach-Object { Copy-Item $_.FullName -Destination compiled-vision -Force }
 
-      - name: Upload optional image encoder
-        if: inputs.build_vision
+      - name: Upload image encoder
         uses: actions/upload-artifact@v4
         with:
-          name: maya-vision-win-cuda13.4-sm${{ inputs.cuda_arch }}
+          name: maya-vision-win-cuda13.5-sm${{ inputs.cuda_arch }}
           path: compiled-vision/
           if-no-files-found: error
           retention-days: 14
@@ -164,7 +164,7 @@ jobs:
       - name: Upload separately packaged CUDA runtime DLLs
         uses: actions/upload-artifact@v4
         with:
-          name: maya-cuda-runtime-13.4-x64
+          name: maya-cuda-runtime-13.5-x64
           path: runtime/
           if-no-files-found: error
           retention-days: 14
