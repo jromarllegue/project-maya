@@ -1,0 +1,170 @@
+name: Build Project Maya Windows CUDA - Inkling, Qwen, Hy4
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_arch:
+        description: 'Target GPU architecture (120 = RTX 50, 89 = RTX 40, 86 = RTX 30)'
+        type: choice
+        default: '120'
+        required: true
+        options:
+          - '120'
+          - '89'
+          - '86'
+      build_vision:
+        description: 'Also compile the optional image encoder (maya-vision.exe)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows CUDA 13.4 / sm_${{ inputs.cuda_arch }}
+    runs-on: windows-2022
+    timeout-minutes: 300
+
+    steps:
+      - name: Check out this Project Maya fork
+        uses: actions/checkout@v4
+
+      - name: Set up Python (for Maya source dependency preparation)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install CUDA Toolkit 13.4 on the build runner
+        uses: ggml-org/llama.cpp/.github/actions/windows-setup-cuda@master
+        with:
+          cuda_version: '13.4'
+          cuda_arch: x64
+
+      - name: Check Ninja and compiler prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Ninja installation failed.' }
+          }
+          if (-not $env:CUDA_PATH) { throw 'CUDA_PATH was not set by the CUDA setup action.' }
+          $nvcc = Join-Path $env:CUDA_PATH 'bin\nvcc.exe'
+          if (-not (Test-Path $nvcc)) { throw "CUDA compiler missing: $nvcc" }
+          & $nvcc --version
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA compiler check failed.' }
+
+      - name: Download pinned llama.cpp sources required by Maya
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import setup; setup.get_llama_cpp()"
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to prepare the pinned llama.cpp dependency.' }
+          if (-not (Test-Path 'third_party/llama.cpp/ggml/CMakeLists.txt')) {
+            throw 'Pinned llama.cpp dependency was not prepared correctly.'
+          }
+
+      - name: Configure Project Maya for portable Windows CUDA
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_arch }} ^
+            -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" ^
+            -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
+            -DMAYA_ENABLE_CUDA=ON ^
+            -DMAYA_ENABLE_HIP=OFF ^
+            -DMAYA_IK2_WINDOWS=ON ^
+            -DMAYA_PORTABLE=ON ^
+            -DMAYA_BUILD_TESTS=OFF || exit /b 1
+
+      - name: Build Inkling 2 Mini, Qwen Flash-Next and Hy4 engines
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake --build build --parallel 2 --target maya-ik2 maya maya-hy4 || exit /b 1
+
+      - name: Stage the three engine executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path compiled | Out-Null
+          foreach ($engine in @('maya-ik2', 'maya', 'maya-hy4')) {
+            $matches = @(Get-ChildItem -Path build -Recurse -File -Filter "$engine.exe")
+            if ($matches.Count -ne 1) { throw "Expected one $engine.exe, found $($matches.Count)." }
+            Copy-Item $matches[0].FullName -Destination (Join-Path 'compiled' "$engine.exe") -Force
+            Write-Host "$engine.exe : $($matches[0].Length) bytes"
+          }
+
+      - name: Upload the successfully built engines BEFORE other packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-engines-win-cuda13.4-sm${{ inputs.cuda_arch }}
+          path: compiled/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Configure optional image encoder
+        if: inputs.build_vision
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake -S tools/vision -B build-vision -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DLLAMA_DIR="%CD%\third_party\llama.cpp" || exit /b 1
+
+      - name: Build optional image encoder
+        if: inputs.build_vision
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cmake --build build-vision --parallel 2 --target maya-vision || exit /b 1
+
+      - name: Stage optional image encoder
+        if: inputs.build_vision
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $matches = @(Get-ChildItem -Path build-vision -Recurse -File -Filter 'maya-vision.exe')
+          if ($matches.Count -ne 1) { throw "Expected one maya-vision.exe, found $($matches.Count)." }
+          New-Item -ItemType Directory -Force -Path compiled-vision | Out-Null
+          Copy-Item $matches[0].FullName -Destination 'compiled-vision/maya-vision.exe' -Force
+          # Keep the encoder's additional dynamic libraries, when its build creates any.
+          Get-ChildItem -Path build-vision -Recurse -File -Filter '*.dll' |
+            ForEach-Object { Copy-Item $_.FullName -Destination compiled-vision -Force }
+
+      - name: Upload optional image encoder
+        if: inputs.build_vision
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-vision-win-cuda13.4-sm${{ inputs.cuda_arch }}
+          path: compiled-vision/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Stage Windows CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaBin = Join-Path $env:CUDA_PATH 'bin'
+          if (-not (Test-Path $cudaBin)) { throw "CUDA runtime folder missing: $cudaBin" }
+          New-Item -ItemType Directory -Force -Path runtime | Out-Null
+          foreach ($pattern in @('cublas64_*.dll', 'cublasLt64_*.dll')) {
+            $matches = @(Get-ChildItem -Path $cudaBin -File -Filter $pattern)
+            if ($matches.Count -eq 0) { throw "Required CUDA DLL not found: $pattern" }
+            $matches | ForEach-Object { Copy-Item $_.FullName -Destination runtime -Force }
+          }
+          foreach ($pattern in @('cudart64_*.dll', 'nvrtc64*.dll', 'nvJitLink*.dll')) {
+            Get-ChildItem -Path $cudaBin -File -Filter $pattern -ErrorAction SilentlyContinue |
+              ForEach-Object { Copy-Item $_.FullName -Destination runtime -Force }
+          }
+
+      - name: Upload separately packaged CUDA runtime DLLs
+        uses: actions/upload-artifact@v4
+        with:
+          name: maya-cuda-runtime-13.4-x64
+          path: runtime/
+          if-no-files-found: error
+          retention-days: 14
