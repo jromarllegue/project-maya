@@ -8,6 +8,11 @@ on:
         type: boolean
         default: false
         required: false
+      vision_only:
+        description: 'Only rebuild the CUDA image encoder; keep the existing inference engines and CUDA DLLs'
+        type: boolean
+        default: false
+        required: false
       cuda_arch:
         description: 'Target GPU architecture (120 = RTX 50, 89 = RTX 40, 86 = RTX 30)'
         type: choice
@@ -23,12 +28,19 @@ permissions:
 
 jobs:
   build:
-    if: ${{ !inputs.runtime_only }}
+    if: ${{ !inputs.runtime_only || inputs.vision_only }}
     name: Windows CUDA 13.5 / sm_${{ inputs.cuda_arch }}
     runs-on: windows-2022
     timeout-minutes: 300
 
     steps:
+      - name: Validate build selection
+        shell: pwsh
+        run: |
+          if ('${{ inputs.runtime_only }}' -eq 'true' -and '${{ inputs.vision_only }}' -eq 'true') {
+            throw 'Select runtime_only or vision_only, not both.'
+          }
+
       - name: Check out this Project Maya fork
         uses: actions/checkout@v4
 
@@ -76,6 +88,7 @@ jobs:
           }
 
       - name: Configure Project Maya for portable Windows CUDA
+        if: ${{ !inputs.vision_only }}
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
@@ -91,12 +104,14 @@ jobs:
             -DMAYA_BUILD_TESTS=OFF || exit /b 1
 
       - name: Build Inkling 2 Mini, Qwen Flash-Next and Hy4 engines
+        if: ${{ !inputs.vision_only }}
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           cmake --build build --parallel 2 --target maya-ik2 maya maya-hy4 || exit /b 1
 
       - name: Stage the three engine executables
+        if: ${{ !inputs.vision_only }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -109,6 +124,7 @@ jobs:
           }
 
       - name: Upload the successfully built engines BEFORE other packaging
+        if: ${{ !inputs.vision_only }}
         uses: actions/upload-artifact@v4
         with:
           name: maya-engines-win-cuda13.5-sm${{ inputs.cuda_arch }}
@@ -116,19 +132,75 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Configure image encoder
+      - name: Apply Maya's native vision compatibility patches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Follow maya.py compile_vision(): GLM-5.3, vision precision, then Inkling 2.
+          python tools/vision/glm5next_patch.py third_party/llama.cpp
+          if ($LASTEXITCODE -ne 0) { throw 'Maya GLM vision/precision patch failed.' }
+          python tools/vision/inkling2v_patch.py third_party/llama.cpp
+          if ($LASTEXITCODE -ne 0) { throw 'Maya Inkling 2 vision patch failed.' }
+          $mtmd = 'third_party/llama.cpp/tools/mtmd'
+          if (-not (Test-Path "$mtmd/models/inkling2v.cpp")) { throw 'Inkling vision graph is missing.' }
+          if (-not (Select-String -LiteralPath "$mtmd/clip-impl.h" -Pattern 'PROJECTOR_TYPE_INKLING2V' -Quiet)) {
+            throw 'Inkling vision projector type was not registered.'
+          }
+          if (-not (Select-String -LiteralPath "$mtmd/CMakeLists.txt" -Pattern 'models/inkling2v.cpp' -SimpleMatch -Quiet)) {
+            throw 'Inkling vision graph was not added to the build.'
+          }
+
+      - name: Configure and build CUDA image encoder
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           cmake -S tools/vision -B build-vision -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
-            -DLLAMA_DIR="%CD%\third_party\llama.cpp" || exit /b 1
+            -DLLAMA_DIR="%CD%\third_party\llama.cpp" ^
+            -DMAYA_PORTABLE=ON ^
+            -DMAYA_VISION_CUDA=ON ^
+            -DMAYA_VISION_HIP=OFF ^
+            -DCMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_arch }} ^
+            -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" ^
+            -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
+            -DMAYA_VISION_FULL=OFF
+          if errorlevel 1 goto full_vision
+          cmake --build build-vision --parallel 2 --target maya-vision
+          if errorlevel 1 goto full_vision
+          goto vision_done
 
-      - name: Build image encoder
-        shell: cmd
-        run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          :full_vision
+          rem Maya's original compile_vision() retries with the full image library if the lean build fails.
+          echo Lean vision build failed. Retrying with the full image library.
+          cmake -S tools/vision -B build-vision -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DLLAMA_DIR="%CD%\third_party\llama.cpp" ^
+            -DMAYA_PORTABLE=ON ^
+            -DMAYA_VISION_CUDA=ON ^
+            -DMAYA_VISION_HIP=OFF ^
+            -DCMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_arch }} ^
+            -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" ^
+            -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
+            -DMAYA_VISION_FULL=ON || exit /b 1
           cmake --build build-vision --parallel 2 --target maya-vision || exit /b 1
+
+          :vision_done
+          exit /b 0
+
+      - name: Verify image encoder build settings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cache = 'build-vision/CMakeCache.txt'
+          foreach ($entry in @('MAYA_VISION_CUDA:BOOL=ON', 'GGML_CUDA:BOOL=ON', 'MAYA_PORTABLE:BOOL=ON')) {
+            if (-not (Select-String -LiteralPath $cache -Pattern $entry -SimpleMatch -Quiet)) {
+              throw "Required vision build setting missing: $entry"
+            }
+          }
+          if (-not (Select-String -LiteralPath $cache -Pattern '^CMAKE_CUDA_ARCHITECTURES:[^=]+=${{ inputs.cuda_arch }}$' -Quiet)) {
+            throw 'Unexpected CUDA architecture in the vision build.'
+          }
+          Write-Host 'Verified CUDA image encoder configuration.'
 
       - name: Stage image encoder
         shell: pwsh
@@ -145,12 +217,13 @@ jobs:
       - name: Upload image encoder
         uses: actions/upload-artifact@v4
         with:
-          name: maya-vision-win-cuda13.5-sm${{ inputs.cuda_arch }}
+          name: maya-vision-win-cuda13.5-sm${{ inputs.cuda_arch }}-gpu
           path: compiled-vision/
           if-no-files-found: error
           retention-days: 14
 
   cuda_runtime:
+    if: ${{ !inputs.vision_only }}
     name: Package CUDA 13.5 runtime DLLs (x64)
     runs-on: windows-2022
     timeout-minutes: 90
