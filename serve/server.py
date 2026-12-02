@@ -163,7 +163,7 @@ from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Even
                             deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            unmark_literals, LiteralMemo)
+                            unmark_literals, LiteralMemo, TemplateError)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -630,6 +630,24 @@ THINK_RESTARTS = 2
 THINK_NOTE = ("[The server's note, not the user: your thinking was cut off there - an end-of-turn marker written "
               "inside the thinking is a quote, not the turn's end. Do not stop: go on with the thinking, right where "
               "it stopped.]")
+# Inkling 2, thinking off, a picture in the request (Service.prepare): the prompt opens the model's own thinking
+# segment, and run() leaves that reasoning out of the answer.  This is that prompt's end - and run()'s sign for it.
+IK2_HIDDEN_THINK = "<|message_model|><|content_thinking|>"
+# Inkling 2, thinking off, text (Service.prepare): the prompt opens the answer's text segment.  The model may still
+# write a note of its reasoning there and answer in a second message: run() reads that note as the reasoning
+# (OutputParser's inkling_note, InklingRewriter's `note`).
+IK2_TEXT_PREFILL = "<|message_model|><|content_text|>"
+
+
+def without_reasoning(answer):
+    """Service.run's events without the reasoning's (Inkling 2's hidden thinking); closed with it."""
+    try:
+        for item in answer:
+            if not (isinstance(item, tuple) and item[0] == "event" and getattr(item[1], "kind", None) == "reasoning"):
+                yield item
+    finally:
+        answer.close()
+
 # A model whose thinking ends the turn even after the restarts above leaves nothing for the answer; the turn goes out
 # with a reasoning block and no content at all, which an agent client retries as an empty answer.  As the loop guard
 # does (LOOP_STOP_NOTE), the turn says so in one line instead of ending empty.
@@ -1182,7 +1200,9 @@ class StrataEngine:
                 print("[maya] " + line[5:].strip(), flush=True)
             if line.startswith("INFO "):
                 for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
+                    k, eq, v = kv.partition("=")
+                    if not eq or not k:      # (a sentence after INFO - maya-ik2's "INFO hand-offs between GPUs: ..."
+                        continue             #  - is not facts: its words were the engine card's keys)
                     self.info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("VRAM "):
                 part = gpu_map.parse(line)
@@ -1307,10 +1327,10 @@ class StrataEngine:
         if part:
             self.vram = [part if v.get("dev") == part["dev"] else v for v in self.vram]
 
-    _TAGGED = ("T ", "LP ", "PP ", "DONE ", "ERR ")
+    _TAGGED = ("T ", "LP ", "PP ", "DP ", "DONE ", "ERR ")
 
     def _route(self, line: str) -> bool:
-        """Several conversations at once: a request's own lines (T / LP / PP / DONE / ERR <rid> ...) go to its queue, the
+        """Several conversations at once: a request's own lines (T / LP / PP / DP / DONE / ERR <rid> ...) go to its queue, the
         engine's (STAT, NOTE) are handled here; True when the line was taken."""
         if line.startswith(self._TAGGED):
             f = line.split(None, 2)
@@ -1320,7 +1340,7 @@ class StrataEngine:
                 if q is not None:
                     q.put(line)
                     return True
-                return line.startswith(("T ", "LP ", "PP ", "DONE "))   # a request already gone: dropped
+                return line.startswith(("T ", "LP ", "PP ", "DP ", "DONE "))   # a request already gone: dropped
             return False
         if line.startswith("STAT "):
             self._parse_stat(line)
@@ -1468,6 +1488,15 @@ class StrataEngine:
         else:
             self._last = v
 
+    def own_progress(self):
+        """The prompt progress of the request this thread runs, (read, total, reuse, ms) or None: with several
+        conversations at once (multi), from its own PP lines.  `progress` is the engine's latest of any request (the
+        Monitor's), and a heartbeat that read it put another conversation's read in this request's prompt_progress: a
+        request waiting behind a 600K read reported that read as its own, and its own count once the other ended."""
+        if self.multi:
+            return getattr(self._tls, "progress", None)
+        return self.progress
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -1476,6 +1505,47 @@ class StrataEngine:
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
+        dp = self.dp                                    # the drafts' split (DP just before this DONE; issue #590)
+        if dp:
+            self.last.update(dp)
+            self.dp = None
+
+    @property
+    def dp(self) -> dict | None:
+        """The DP line's split draft counters, waiting for the DONE that follows it (per request thread in multi)."""
+        if self.multi:
+            return getattr(self._tls, "dp", None)
+        return getattr(self, "_dp", None)
+
+    @dp.setter
+    def dp(self, v):
+        if self.multi:
+            self._tls.dp = v
+        else:
+            self._dp = v
+
+    def _parse_dp(self, line):
+        """DP [rid] kept=N offered=N ds_kept=N ds_offered=N lk_kept=N lk_offered=N rounds=N [pos=1:k/r,...]
+        (maya-ds4: the request's drafts by source - DSpark's and the prompt lookup's, issue #590; the DONE's
+        drafts_accepted/drafts_offered are their sum, as before)."""
+        names = {"kept": "drafts_accepted", "offered": "drafts_offered", "ds_kept": "dspark_accepted",
+                 "ds_offered": "dspark_offered", "lk_kept": "lookup_accepted", "lk_offered": "lookup_offered",
+                 "rounds": "lookup_rounds"}
+        st = {}
+        for kv in line.split()[1:]:
+            k, _, v = kv.partition("=")
+            if k in names:
+                try:
+                    st[names[k]] = int(v)
+                except ValueError:
+                    pass
+            elif k == "pos":
+                try:
+                    st["draft_positions"] = [[int(x) for x in p.split(":")[1].split("/")]
+                                             for p in v.split(",") if ":" in p]
+                except (ValueError, IndexError):
+                    pass
+        self.dp = st
 
     def _asked_end(self) -> int:
         """How many times the server told the engine to cut whatever runs (STOP for all, QUIT, WRAP): a request
@@ -1757,6 +1827,8 @@ class StrataEngine:
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
+                elif line.startswith("DP "):                 # the drafts' split, right before this request's DONE
+                    self._parse_dp(line)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -1810,6 +1882,9 @@ class StrataEngine:
                     if line.startswith("ERR"):
                         self._done_after_err()
                         break
+                    if line.startswith("DP "):
+                        self._parse_dp(line)
+                        continue
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         if said:
@@ -1881,6 +1956,7 @@ class StrataEngine:
         with self._routes_lock:
             self._routes[rid] = q
         self._tls.rid = rid
+        self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
@@ -1959,13 +2035,15 @@ class StrataEngine:
                         yield t
                 elif line.startswith("PP "):
                     if len(f) >= 4 and f[2].isdigit() and f[3].isdigit():
-                        self.progress = (int(f[2]), int(f[3]),
-                                         int(f[6]) if len(f) >= 7 and f[6].isdigit() else 0,
-                                         float(f[4]) if len(f) >= 5 else 0.0)
+                        self.progress = self._tls.progress = (int(f[2]), int(f[3]),
+                                                              int(f[6]) if len(f) >= 7 and f[6].isdigit() else 0,
+                                                              float(f[4]) if len(f) >= 5 else 0.0)
                         self.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
                     if cancel.is_set():
                         return
                     yield None
+                elif line.startswith("DP "):
+                    self._parse_dp("DP " + line.split(None, 2)[2])
                 elif line.startswith("DONE "):
                     self._parse_done("DONE " + line.split(None, 2)[2])
                     done = True
@@ -1995,6 +2073,9 @@ class StrataEngine:
                         break
                     if line is None or line.startswith("ERR "):
                         break
+                    if line.startswith("DP "):
+                        self._parse_dp("DP " + line.split(None, 2)[2])
+                        continue
                     if line.startswith("DONE "):
                         self._parse_done("DONE " + line.split(None, 2)[2])
                         break
@@ -2617,7 +2698,7 @@ def child_env(cfg: dict) -> dict:
     env = dict(os.environ)
     if gpu_list(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (setup's KFD order)
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
-    elif gpu_list(cfg) and cfg.get("backend") != "metal":   # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
+    elif gpu_list(cfg) and cfg.get("backend") not in ("metal", "intel"):   # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
@@ -3009,6 +3090,10 @@ class RequestStat:
 
 
 class Service:
+    # Inkling 2 Small (main(): its config): a picture with thinking off gets the model's thinking segment, hidden
+    # (prepare, IK2_HIDDEN_THINK).  Mini answers those plainly in its text segment and keeps it, as before.
+    ik2_hidden_think = False
+
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
@@ -3888,6 +3973,7 @@ class Service:
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip",
+                                       intel=getattr(self, "backend", None) == "intel",
                                        busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
@@ -4123,6 +4209,15 @@ class Service:
              "Prompts the loop guard left the model's repeats out of (a conversation that repeats itself)",
              guard["collapsed"]),
         ]
+        rows += [(f"maya:{name}", "counter", help_, t[key]) for name, key, help_ in (
+            ("drafts_offered_total", "drafts_offered", "Drafts verified (DSpark and prompt lookup)"),
+            ("drafts_accepted_total", "drafts_accepted", "Drafts kept"),
+            ("dspark_drafts_offered_total", "dspark_offered", "DSpark drafter's drafts verified"),
+            ("dspark_drafts_accepted_total", "dspark_accepted", "DSpark drafter's drafts kept"),
+            ("lookup_drafts_offered_total", "lookup_offered", "Prompt lookup's drafts verified"),
+            ("lookup_drafts_accepted_total", "lookup_accepted", "Prompt lookup's drafts kept"),
+            ("lookup_rounds_total", "lookup_rounds", "Prompt lookup rounds"),
+        ) if t.get(key) is not None]
         rows += [(f"maya:engine_{k}", "counter" if k in self.PROM_STAT_COUNTERS else "gauge", h, stat[k])
                  for k, h in self.PROM_STAT.items()
                  if isinstance(stat.get(k), (int, float)) and not isinstance(stat.get(k), bool)]
@@ -4265,7 +4360,14 @@ class Service:
             # template writes an earlier turn that had no reasoning.  (With tools the turn is left to the model: its
             # first segment may be a call.)
             kwargs = {**kwargs, "enable_thinking": False}
-            prefill = "<|message_model|><|content_text|>"
+            prefill = IK2_TEXT_PREFILL   # (a note of its reasoning there and a second message: run() reads it so)
+            if self.ik2_hidden_think and media_of(messages):
+                # Inkling 2 Small, a picture: at that level the model still reasons first - and with its text segment
+                # opened, it wrote that reasoning as the answer's text, then a second text message with the answer
+                # ("The user is asking ... I should answer directly.The word written is ...").  The prompt opens its
+                # thinking segment instead, as with thinking on, and run() keeps that reasoning out of the answer.
+                # (Text requests, and Mini: as before.)
+                prefill = IK2_HIDDEN_THINK
         given["_prefill"] = prefill
         given["_starts"] = starts
         given["_think_after"] = self._think_after(tools) if not prefill else None
@@ -4439,7 +4541,8 @@ class Service:
                                       f"({len(ids)} tokens) + max tokens ({max_new}) exceeds the context; requests "
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        thinking = kwargs.get("enable_thinking", True) is not False
+        # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
+        thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
@@ -4451,7 +4554,7 @@ class Service:
     def chat_prompt(self, req: dict):
         """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
         level included), for measuring its prompt without running it."""
-        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False))
+        messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5039,24 +5142,38 @@ class Service:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
-        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
+        """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
+        hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
+        answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
+        if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
+            return without_reasoning(answer)
+        return answer
+
+    def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
+        """run()'s answer, every event of it."""
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
-        def new_parser(in_thinking=None):
+        def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
                                 token_only_end=getattr(self.template, "deepseek", False) and self.think_end_id is not None,
+                                quoted_think_end=(getattr(self.template, "glm_effort", False)
+                                                  or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 strict_tools=responses, single_tool=single_tool,
-                                unions=getattr(self.template, "glm_dsa", False))
-        parser = new_parser()
+                                unions=getattr(self.template, "glm_dsa", False), inkling_note=note)
+        prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
+        # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
+        # second message, is the reasoning (IK2_TEXT_PREFILL).  Only the request's own first parser reads it so
+        parser = new_parser(note=bool(getattr(self.template, "inkling", False)) and not thinking and
+                            prefill == IK2_TEXT_PREFILL)
         # calls the loop guard blocks in this answer (prepare, _block_suffixes): {(name, args): (ToolRepeat, ids)}.
         # While there are any, the answer's calls are held back (`pending`) until it ends; one that ends it alone
         # with a blocked call never goes out - the server answers it in the prompt and the model goes on, as often as
@@ -5072,10 +5189,10 @@ class Service:
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
-        prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         pre_events = parser.feed(prefill) if prefill else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         reasoning_tokens = 0
+        note_tokens = 0                                 # (Inkling's held note: reasoning tokens once it is the reasoning)
         held = ""                                       # text that may be the start of a stop marker (stop_texts)
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
@@ -5288,7 +5405,8 @@ class Service:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
                             last_print = self._progress(last_print)
-                            pr = getattr(self.engine, "progress", None)   # (read, total, reuse, ms), the PP parse
+                            own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
+                            pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
                                             "time_ms": round(pr[3])} if pr and len(pr) >= 4 else None)
                             continue
@@ -5299,6 +5417,9 @@ class Service:
                                     answered = answered or ev.kind != "reasoning"
                                     yield "event", ev
                                 held = ""
+                            for ev in parser.release():  # (Inkling's held note: the answer's text, as before)
+                                answered = answered or ev.kind != "reasoning"
+                                yield "event", ev
                             if not answered:             # (a model with no end-of-thinking token, still thinking)
                                 said_note = True
                                 yield "event", Event("content", LOOP_STOP_NOTE)
@@ -5422,6 +5543,8 @@ class Service:
                         seg["ids"].append(t)
                         if parser.state == "reasoning":
                             reasoning_tokens += 1
+                        elif parser.holding:
+                            note_tokens += 1
                         if n_top is not None:
                             e = logprob_entry(self.tok, t, n_top)
                             if e is not None:
@@ -5455,6 +5578,9 @@ class Service:
                         evs = with_lp(parser.close_reasoning() if end_think and parser.token_only_end
                                       else parser.feed(text), was)
                         self._say_malformed(parser)
+                        if note_tokens and not parser.holding:   # (the note went out: as the reasoning, or not)
+                            reasoning_tokens += note_tokens if parser.noted else 0
+                            note_tokens = 0
                         self._note(n, evs, stat)
                         last_print = self._progress(last_print)
                         for ev in evs:
@@ -5492,6 +5618,10 @@ class Service:
                         for ev in with_lp(parser.feed(held), was):
                             yield "event", ev
                         held = ""
+                    was = parser.state          # (Inkling's held note at the answer's end: its text, as before)
+                    for ev in with_lp(parser.release(), was):
+                        answered = answered or ev.kind != "reasoning"
+                        yield "event", ev
                     if finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
                         # DeepSeek writes the call it means to make in its thinking and can end the turn there: the
                         # reasoning holds a whole <tool_call>, the answer holds nothing, and an agent client sees a
@@ -5549,6 +5679,9 @@ class Service:
                             for ev in with_lp(parser.feed(held), was):
                                 yield "event", ev
                             held = ""
+                        was = parser.state
+                        for ev in with_lp(parser.release(), was):   # (what was written stands: Inkling's note too)
+                            yield "event", ev
                         raise EngineFault(f"the engine's numbers went non-finite after {n} tokens ({e}); the answer "
                                           "was cut there (not the token limit)") from e
                     else:
@@ -5598,7 +5731,14 @@ class Service:
                         "hit_rate": hit_rate,
                         # the drafts offered and kept (the engine's DONE line; None: it reported none)
                         "drafts_offered": last.get("drafts_offered"), "drafts_accepted": last.get("drafts_accepted"),
+                        "drafts_kept": last.get("drafts_accepted"),   # (issue #590's name for the kept drafts)
                         "spec_off": stat.spec_off,
+                        # the drafts' split, when the engine's DP line reported it (issue #590)
+                        **({dst: last[src] for src, dst in (
+                            ("dspark_accepted", "dspark_kept"), ("dspark_offered", "dspark_offered"),
+                            ("lookup_accepted", "lookup_kept"), ("lookup_offered", "lookup_offered"),
+                            ("lookup_rounds", "lookup_rounds"), ("draft_positions", "draft_positions"))
+                            if src in last}),
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
                     t = self.totals
@@ -5610,6 +5750,11 @@ class Service:
                     book = (len(ids), last.get("reused") or 0, n)
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
+                    # the drafts (their DP split too, when the engine reported it): the stat dashboard reads these
+                    for k in ("drafts_accepted", "drafts_offered", "dspark_accepted", "dspark_offered",
+                              "lookup_accepted", "lookup_offered", "lookup_rounds"):
+                        if last.get(k) is not None:
+                            t[k] = t.get(k, 0) + last[k]
                     fresh = getattr(self.engine, "last", None)
                     if fresh is not None and fresh is not before:      # the engine's clock for THIS request
                         timings = request_timings(len(ids), n, last)
@@ -5644,7 +5789,8 @@ class Service:
                        "timings": timings, "stop_sequence": matched if finish == "stop" else None}
 
 
-CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups")
+CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups",
+             "dspark_accepted", "dspark_offered", "lookup_accepted", "lookup_offered", "lookup_rounds")
 
 
 def merge_calls(calls: list[dict]) -> dict:
@@ -5666,6 +5812,7 @@ def merge_calls(calls: list[dict]) -> dict:
         for k in CALL_SUMS:
             if all(k in c for c in calls):
                 merged[k] = sum(c[k] for c in calls)
+        merged.pop("draft_positions", None)   # per-slice arrays do not merge into one request's
     return merged
 
 
@@ -6611,7 +6758,7 @@ def make_handler(svc: Service):
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
+            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -7196,8 +7343,11 @@ def make_handler(svc: Service):
                     self.wfile.write(body)
                     return
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
-                    # (a list of messages of the wrong shape: a 400 in plain words before anything reads it)
-                    check_messages(req, "input" if path == "/v1/responses" else "messages")
+                    # (a list of messages of the wrong shape, or no message at all: a 400 in plain words before
+                    # anything reads it.  Only Chat Completions and Anthropic's messages need a message to answer
+                    # with; /v1/responses checks its own `input` (serve/responses.py, whose message stays as is))
+                    check_messages(req, "input" if path == "/v1/responses" else "messages",
+                                   nonempty=path != "/v1/responses")
                     # file parts (OpenAI file / Responses input_file / Anthropic document): their text, or a
                     # scanned PDF's pages as pictures, before anything reads the messages (serve/attach.py)
                     attach.expand_request(req, {"/v1/responses": "responses", "/v1/messages": "anthropic"}.get(
@@ -7228,6 +7378,13 @@ def make_handler(svc: Service):
                     self._json(ENGINE_ERROR_STATUS, engine_error_body(e, anthropic=path == "/v1/messages"))
             except EngineDied as e:
                 self._fail(503, "server_error", died_text(e))
+            except TemplateError as e:
+                # the chat template refusing the request it was handed (a message with an unknown role, or no role:
+                # serve/chat_template.jinja's raise_exception).  jinja2's exception is no ValueError, so it escaped
+                # every clause above and socketserver closed the socket with no answer at all - and a client that gets
+                # nothing cannot tell a bad request from a route the server does not serve
+                traceback.print_exc()
+                self._fail(400, "invalid_request_error", f"malformed request ({e})")
             except (KeyError, TypeError, AttributeError, IndexError) as e:
                 # a field of the wrong shape (Strata: a 400 with the traceback in the log, not a dropped connection)
                 traceback.print_exc()
@@ -7475,7 +7632,7 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False))
+            messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -7510,7 +7667,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
+            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -7620,7 +7777,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False))
+            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -7678,6 +7835,14 @@ class Server(ThreadingHTTPServer):
         try:
             if service is not None:
                 service.response_jobs.close()
+                # the hardware sampler behind /metrics ends with its server's socket: each server closed with its
+                # sampler left reading the sensors every second - every test server of the suite - kept a thread for
+                # ever. (main()'s stop does not close the socket: the stall watchdog reads the sampler while the
+                # request in progress wraps up.)
+                tel = getattr(service, "telemetry", None)
+                if tel is not None and callable(getattr(tel, "stop", None)):
+                    tel.stop()
+                    service.telemetry = None            # (a later serve() of the same service starts a new one)
         finally:
             super().server_close()
 
@@ -8029,6 +8194,14 @@ def stop_signals(stop: threading.Event) -> None:
             pass
 
 
+def _fileno(f) -> int | None:
+    """A stream's descriptor, or None (an in-memory stream, a closed one)."""
+    try:
+        return f.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     """--parent-pipe: stdin is a pipe from the program that started the server (maya.py), which writes nothing and
     holds it open while it runs.  Its end - however that program ended: a crash, SIGKILL, Task Manager - closes it,
@@ -8054,8 +8227,17 @@ def watch_parent(stop, stdin=None, getppid=None, poll: float = 1.0) -> None:
     def eof():
         try:
             if not (os.name == "nt" and stdin is None and closed_polling()):
-                while src.read(1 << 12):
-                    pass
+                fd = _fileno(src) if os.name != "nt" else None
+                if fd is not None:
+                    # POSIX: the descriptor itself, not the buffered stdin - a thread blocked in the buffer's read()
+                    # holds its lock, and a server that ends while maya.py still runs (a SIGTERM to the server itself)
+                    # could not close stdin at its exit: "Fatal Python error: _enter_buffered_busy", an abort (rc 250
+                    # through maya.py) instead of 0.  os.read holds no lock of Python's.
+                    while os.read(fd, 1 << 12):
+                        pass
+                else:
+                    while src.read(1 << 12):
+                        pass
         except (OSError, ValueError, AttributeError):
             pass
         stop("the program that started it ended")
@@ -8409,6 +8591,7 @@ def main() -> int:
         from serve import telemetry
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
+    svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
         svc.model_label += " · AMD + NVIDIA"
     if a.config:
