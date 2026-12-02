@@ -1,4 +1,4 @@
-name: Build Project Maya Windows CUDA - Inkling, Qwen, Hy4
+name: Build Project Maya Windows CUDA
 
 on:
   workflow_dispatch:
@@ -13,6 +13,19 @@ on:
         type: boolean
         default: false
         required: false
+      engine:
+        description: 'Build all engines and packages, or rebuild only one engine (ignored in runtime_only and vision_only modes)'
+        type: choice
+        default: 'all'
+        required: true
+        options:
+          - 'all'
+          - 'maya'
+          - 'maya-ik2'
+          - 'maya-hy4'
+          - 'maya-ds4'
+          - 'maya-mm3'
+          - 'maya-ling'
       cuda_arch:
         description: 'Target GPU architecture (120 = RTX 50, 89 = RTX 40, 86 = RTX 30)'
         type: choice
@@ -29,17 +42,31 @@ permissions:
 jobs:
   build:
     if: ${{ !inputs.runtime_only || inputs.vision_only }}
-    name: Windows CUDA 13.5 / sm_${{ inputs.cuda_arch }}
+    name: Windows CUDA 13.5 / sm_${{ inputs.cuda_arch }} / ${{ inputs.vision_only && 'vision' || inputs.engine }}
     runs-on: windows-2022
     timeout-minutes: 300
 
     steps:
       - name: Validate build selection
         shell: pwsh
+        env:
+          MAYA_SELECTED_ENGINE: ${{ inputs.engine }}
         run: |
           if ('${{ inputs.runtime_only }}' -eq 'true' -and '${{ inputs.vision_only }}' -eq 'true') {
             throw 'Select runtime_only or vision_only, not both.'
           }
+          if ('${{ inputs.vision_only }}' -eq 'true') { return }
+          $engines = @('maya-ik2', 'maya', 'maya-hy4', 'maya-ds4', 'maya-mm3', 'maya-ling')
+          $selected = $env:MAYA_SELECTED_ENGINE
+          if ($selected -eq 'all') {
+            $targets = $engines
+          } elseif ($selected -cin $engines) {
+            $targets = @($selected)
+          } else {
+            throw "Unknown Maya engine: $selected"
+          }
+          "MAYA_ENGINE_TARGETS=$($targets -join ' ')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Selected engine targets: $($targets -join ', ')"
 
       - name: Check out this Project Maya fork
         uses: actions/checkout@v4
@@ -99,24 +126,26 @@ jobs:
             -DCUDAToolkit_ROOT="%CUDA_PATH%" ^
             -DMAYA_ENABLE_CUDA=ON ^
             -DMAYA_ENABLE_HIP=OFF ^
+            -DMAYA_ENABLE_SYCL=OFF ^
             -DMAYA_IK2_WINDOWS=ON ^
+            -DMAYA_LING_WINDOWS=ON ^
             -DMAYA_PORTABLE=ON ^
             -DMAYA_BUILD_TESTS=OFF || exit /b 1
 
-      - name: Build Inkling 2 Mini, Qwen Flash-Next and Hy4 engines
+      - name: Build selected Maya engines
         if: ${{ !inputs.vision_only }}
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
-          cmake --build build --parallel 2 --target maya-ik2 maya maya-hy4 || exit /b 1
+          cmake --build build --parallel 2 --target %MAYA_ENGINE_TARGETS% || exit /b 1
 
-      - name: Stage the three engine executables
+      - name: Stage the selected engine executables
         if: ${{ !inputs.vision_only }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path compiled | Out-Null
-          foreach ($engine in @('maya-ik2', 'maya', 'maya-hy4')) {
+          foreach ($engine in ($env:MAYA_ENGINE_TARGETS -split ' ')) {
             $matches = @(Get-ChildItem -Path build -Recurse -File -Filter "$engine.exe")
             if ($matches.Count -ne 1) { throw "Expected one $engine.exe, found $($matches.Count)." }
             Copy-Item $matches[0].FullName -Destination (Join-Path 'compiled' "$engine.exe") -Force
@@ -127,12 +156,13 @@ jobs:
         if: ${{ !inputs.vision_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: maya-engines-win-cuda13.5-sm${{ inputs.cuda_arch }}
+          name: ${{ inputs.engine == 'all' && format('maya-engines-win-cuda13.5-sm{0}', inputs.cuda_arch) || format('{0}-win-cuda13.5-sm{1}', inputs.engine, inputs.cuda_arch) }}
           path: compiled/
           if-no-files-found: error
           retention-days: 14
 
       - name: Apply Maya's native vision compatibility patches
+        if: ${{ inputs.vision_only || inputs.engine == 'all' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -151,6 +181,7 @@ jobs:
           }
 
       - name: Configure and build CUDA image encoder
+        if: ${{ inputs.vision_only || inputs.engine == 'all' }}
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
@@ -188,6 +219,7 @@ jobs:
           exit /b 0
 
       - name: Verify image encoder build settings
+        if: ${{ inputs.vision_only || inputs.engine == 'all' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -203,6 +235,7 @@ jobs:
           Write-Host 'Verified CUDA image encoder configuration.'
 
       - name: Stage image encoder
+        if: ${{ inputs.vision_only || inputs.engine == 'all' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -215,6 +248,7 @@ jobs:
             ForEach-Object { Copy-Item $_.FullName -Destination compiled-vision -Force }
 
       - name: Upload image encoder
+        if: ${{ inputs.vision_only || inputs.engine == 'all' }}
         uses: actions/upload-artifact@v4
         with:
           name: maya-vision-win-cuda13.5-sm${{ inputs.cuda_arch }}-gpu
@@ -223,7 +257,7 @@ jobs:
           retention-days: 14
 
   cuda_runtime:
-    if: ${{ !inputs.vision_only }}
+    if: ${{ !inputs.vision_only && (inputs.runtime_only || inputs.engine == 'all') }}
     name: Package CUDA 13.5 runtime DLLs (x64)
     runs-on: windows-2022
     timeout-minutes: 90
@@ -240,6 +274,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not $env:CUDA_PATH) { throw 'CUDA_PATH is missing after toolkit setup.' }
+          $nvcc = Join-Path $env:CUDA_PATH 'bin\nvcc.exe'
+          if (-not (Test-Path $nvcc)) { throw "CUDA compiler missing: $nvcc" }
+          $nvccVersion = & $nvcc --version
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA compiler check failed.' }
+          if (($nvccVersion -join "`n") -notmatch 'release 13\.5') {
+            throw "Expected CUDA 13.5, but detected a different CUDA compiler at $nvcc."
+          }
           $cudaFolders = @(
             (Join-Path $env:CUDA_PATH 'bin\x64'),
             (Join-Path $env:CUDA_PATH 'bin')
