@@ -26,6 +26,8 @@ on:
           - 'maya-ds4'
           - 'maya-mm3'
           - 'maya-ling'
+          - 'maya-qwen4moe'
+          - 'maya-nemochonk'
       cuda_arch:
         description: 'Target GPU architecture (120 = RTX 50, 89 = RTX 40, 86 = RTX 30)'
         type: choice
@@ -56,7 +58,7 @@ jobs:
             throw 'Select runtime_only or vision_only, not both.'
           }
           if ('${{ inputs.vision_only }}' -eq 'true') { return }
-          $engines = @('maya-ik2', 'maya', 'maya-hy4', 'maya-ds4', 'maya-mm3', 'maya-ling')
+          $engines = @('maya-ik2', 'maya', 'maya-hy4', 'maya-ds4', 'maya-mm3', 'maya-ling', 'maya-qwen4moe', 'maya-nemochonk')
           $selected = $env:MAYA_SELECTED_ENGINE
           if ($selected -eq 'all') {
             $targets = $engines
@@ -129,6 +131,9 @@ jobs:
             -DMAYA_ENABLE_SYCL=OFF ^
             -DMAYA_IK2_WINDOWS=ON ^
             -DMAYA_LING_WINDOWS=ON ^
+            -DMAYA_QWEN4MOE=ON ^
+            -DMAYA_NEMOCHONK=ON ^
+            -DMAYA_GGML_DIR="%CD%\third_party\llama.cpp" ^
             -DMAYA_PORTABLE=ON ^
             -DMAYA_BUILD_TESTS=OFF || exit /b 1
 
